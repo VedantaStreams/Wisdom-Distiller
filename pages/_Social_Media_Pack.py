@@ -152,8 +152,7 @@ OUTPUT — STRICT JSON ONLY, no markdown fences, no preamble:
 
 def generate_pack(quote: str, speaker: str, scripture: str,
                   anthropic_key: str) -> dict:
-    import anthropic as _anthropic
-    client = _anthropic.Anthropic(api_key=anthropic_key)
+    from utils.claude_client import ask_claude
 
     context = ""
     if speaker:
@@ -165,13 +164,7 @@ def generate_pack(quote: str, speaker: str, scripture: str,
         f"{context}\nQuote:\n\"{quote}\""
     )
 
-    msg = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=2000,
-        system=SOCIAL_PROMPT,
-        messages=[{"role": "user", "content": user_content}]
-    )
-    raw = msg.content[0].text.strip()
+    raw = ask_claude(anthropic_key, user_content, system=SOCIAL_PROMPT).strip()
     raw = re.sub(r"^```json\s*", "", raw)
     raw = re.sub(r"^```\s*", "", raw)
     raw = re.sub(r"\s*```$", "", raw)

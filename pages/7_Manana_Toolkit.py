@@ -177,15 +177,9 @@ def _guard():
     return True
 
 
-def _call_claude(prompt: str, max_tokens: int = 2000) -> str:
-    import anthropic
-    client = anthropic.Anthropic(api_key=anthropic_key)
-    msg = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=max_tokens,
-        messages=[{"role": "user", "content": prompt}]
-    )
-    return msg.content[0].text
+def _call_claude(prompt: str) -> str:
+    from utils.claude_client import ask_claude
+    return ask_claude(anthropic_key, prompt)
 
 
 def _header_meta():
@@ -216,7 +210,7 @@ if run_prashna:
                 f"DISCOURSE:\n{discourse_text}"
             )
             try:
-                result = _call_claude(prompt, max_tokens=800)
+                result = _call_claude(prompt)
                 st.session_state["mn_prashna"] = result
             except Exception as e:
                 st.error(f"❌ {e}")
@@ -269,7 +263,7 @@ if run_saramrita:
                 f"DISCOURSE:\n{discourse_text}"
             )
             try:
-                result = _call_claude(prompt, max_tokens=600)
+                result = _call_claude(prompt)
                 st.session_state["mn_saramrita"] = result
             except Exception as e:
                 st.error(f"❌ {e}")
@@ -336,7 +330,7 @@ if run_punar:
                 f"DISCOURSE:\n{discourse_text}"
             )
             try:
-                result = _call_claude(prompt, max_tokens=800)
+                result = _call_claude(prompt)
                 st.session_state["mn_punar"] = result
             except Exception as e:
                 st.error(f"❌ {e}")
@@ -394,7 +388,7 @@ if run_pada:
                 f"DISCOURSE:\n{discourse_text}"
             )
             try:
-                raw = _call_claude(prompt, max_tokens=2500)
+                raw = _call_claude(prompt)
                 st.session_state["mn_pada_raw"] = raw
 
                 # Parse into structured list for CSV

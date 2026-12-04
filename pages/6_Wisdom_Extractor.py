@@ -178,8 +178,7 @@ If group_by_topic is true, replace "quotes" with "quote_groups":
 
 def call_extractor(transcript: str, anthropic_key: str,
                    quote_count: int = 10, group_by_topic: bool = False) -> dict:
-    import anthropic as _anthropic
-    client = _anthropic.Anthropic(api_key=anthropic_key)
+    from utils.claude_client import ask_claude
 
     # Build dynamic prompt with the user's choices injected
     group_instruction = (
@@ -193,13 +192,8 @@ def call_extractor(transcript: str, anthropic_key: str,
         + f"\n\n{group_instruction}"
     )
 
-    msg = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=4000,
-        system=system,
-        messages=[{"role": "user", "content": f"Discourse transcript:\n\n{transcript}"}]
-    )
-    raw = msg.content[0].text.strip()
+    raw = ask_claude(anthropic_key, f"Discourse transcript:\n\n{transcript}",
+                     system=system).strip()
 
     # Strategy 1: strip markdown fences
     raw = re.sub(r"^```json\s*", "", raw)

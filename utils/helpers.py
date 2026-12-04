@@ -2,6 +2,45 @@ import os
 import re
 import math
 import subprocess
+from utils.claude_client import ask_claude, ClaudeTruncated
+
+# Output ceiling for the long-form calls (full transcript, translation).
+# Sonnet 5.5 allows up to 128K; these calls stream, so a high ceiling is safe.
+LONG_OUTPUT_TOKENS = 64000
+
+
+def _split_in_two(text: str) -> tuple:
+    """Split text near its middle at the cleanest boundary available."""
+    mid = len(text) // 2
+    for sep in ("\n\n", ". ", "। ", "\n", " "):
+        b = text.rfind(sep, 0, mid)
+        if b == -1:
+            b = text.find(sep, mid)
+        if b > 0:
+            cut = b + len(sep)
+            return text[:cut], text[cut:]
+    return text[:mid], text[mid:]
+
+
+def _paragraph_chunks(text: str, size: int) -> list:
+    """Group paragraphs into chunks of at most `size` chars, never cutting mid-paragraph
+    unless a single paragraph is itself longer than `size`."""
+    chunks, current = [], ""
+    for para in text.split("\n\n"):
+        while len(para) > size:
+            head, para = _split_in_two(para) if len(para) < 2 * size else (para[:size], para[size:])
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(head)
+        if current and len(current) + 2 + len(para) > size:
+            chunks.append(current)
+            current = para
+        else:
+            current = f"{current}\n\n{para}" if current else para
+    if current:
+        chunks.append(current)
+    return chunks
 import tempfile
 from pathlib import Path
 
@@ -267,8 +306,6 @@ def summarize_text(transcript: str, style: str,
                    columns: list, anthropic_key: str,
                    custom_prompt: str = "") -> str:
     """Summarize transcript using Claude API."""
-    import anthropic
-    client = anthropic.Anthropic(api_key=anthropic_key)
     max_chars = 150_000
 
     focus_note = ""
@@ -282,34 +319,17 @@ def summarize_text(transcript: str, style: str,
             "[SANSKRIT TERM] — produce clean, flowing output only."
         )
 
-    def call_claude(prompt: str, text: str, max_tokens: int = 2000) -> str:
+    def call_claude(prompt: str, text: str) -> str:
         if len(text) > max_chars:
             parts = [text[i:i+max_chars] for i in range(0, len(text), max_chars)]
-            summaries = []
-            for part in parts:
-                msg = client.messages.create(
-                    model="claude-sonnet-4-5",
-                    max_tokens=1500,
-                    messages=[{"role": "user",
-                                "content": f"Summarize this section.{focus_note}\n\n{part}"}],
-                )
-                summaries.append(msg.content[0].text)
+            summaries = [
+                ask_claude(anthropic_key,
+                           f"Summarize this section.{focus_note}\n\n{part}")
+                for part in parts
+            ]
             combined = "\n\n".join(summaries)
-            final = client.messages.create(
-                model="claude-sonnet-4-5",
-                max_tokens=max_tokens,
-                messages=[{"role": "user",
-                            "content": f"{prompt}\n\n{combined}"}],
-            )
-            return final.content[0].text
-        else:
-            msg = client.messages.create(
-                model="claude-sonnet-4-5",
-                max_tokens=max_tokens,
-                messages=[{"role": "user",
-                            "content": f"{prompt}\n\n{text}"}],
-            )
-            return msg.content[0].text
+            return ask_claude(anthropic_key, f"{prompt}\n\n{combined}")
+        return ask_claude(anthropic_key, f"{prompt}\n\n{text}")
 
     if style == "Structured table":
         col_desc = "\n".join(
@@ -326,7 +346,7 @@ def summarize_text(transcript: str, style: str,
             f"For Sanskrit terms, add meaning in parentheses."
             + focus_note
         )
-        return call_claude(prompt, transcript, max_tokens=3000)
+        return call_claude(prompt, transcript)
     else:
         prompt = STYLE_PROMPTS.get(style, STYLE_PROMPTS["Bullet highlights"]) + focus_note
         return call_claude(prompt, transcript)
@@ -338,8 +358,6 @@ def structure_transcript(raw: str, anthropic_key: str,
                          verse_range: str = "",
                          custom_prompt: str = "") -> str:
     """Transform raw transcript into full structured document using Claude SDK."""
-    import anthropic
-    client = anthropic.Anthropic(api_key=anthropic_key)
 
     custom_note = ""
     if custom_prompt and custom_prompt.strip():
@@ -386,39 +404,43 @@ def structure_transcript(raw: str, anthropic_key: str,
         + "\nRaw transcript:\n\n"
     )
 
-    CHUNK = 80000
-    if len(raw) <= CHUNK:
-        msg = client.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=8000,
-            messages=[{"role": "user", "content": prompt + raw}]
-        )
-        return msg.content[0].text
+    def structure_piece(piece: str, final: bool, multipart: bool) -> list:
+        """Structure one piece of the transcript. If the reply would be cut off
+        (long discourse, many focus presets), split the piece in two and
+        structure each half, so no part of the discourse is lost."""
+        if not multipart:
+            note = ""
+        elif final:
+            note = "\n[Final part - structure it fully and add all end sections]\n"
+        else:
+            note = "\n[Partial section - structure it fully; do NOT add the end sections yet]\n"
+        try:
+            return [ask_claude(anthropic_key, prompt + note + piece,
+                               max_tokens=LONG_OUTPUT_TOKENS)]
+        except ClaudeTruncated:
+            if len(piece) < 4000:
+                raise
+            first, second = _split_in_two(piece)
+            return (structure_piece(first, False, True)
+                    + structure_piece(second, final, True))
 
-    parts = []
-    pos, chunk_num = 0, 0
-    total = max(1, (len(raw) + CHUNK - 1) // CHUNK)
+    CHUNK = 80000
+    chunks = []
+    pos = 0
     while pos < len(raw):
-        chunk_num += 1
         end = min(pos + CHUNK, len(raw))
         if end < len(raw):
             b = raw.rfind(". ", pos, end)
             if b != -1:
                 end = b + 1
-        chunk = raw[pos:end]
+        chunks.append(raw[pos:end])
         pos = end
-        note = (
-            f"\n[Part {chunk_num}/{total} - structure fully, no end sections yet]\n"
-            if chunk_num < total else
-            f"\n[Final part {chunk_num}/{total} - structure and add all end sections]\n"
-        )
-        msg = client.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=8000,
-            messages=[{"role": "user", "content": prompt + note + chunk}]
-        )
-        parts.append(("\n\n---\n\n" + msg.content[0].text) if chunk_num > 1 else msg.content[0].text)
-    return "\n".join(parts)
+
+    parts = []
+    for i, chunk in enumerate(chunks):
+        parts += structure_piece(chunk, final=(i == len(chunks) - 1),
+                                 multipart=len(chunks) > 1)
+    return "\n\n---\n\n".join(parts)
 
 
 # ── Translation ───────────────────────────────────────────────────────────────
@@ -435,9 +457,9 @@ LANGUAGES = {
 
 def translate_text(text, language, anthropic_key):
     """Translate text fully into target language. Sanskrit terms preserved as-is."""
-    import anthropic
-    client = anthropic.Anthropic(api_key=anthropic_key)
-    max_chars = 150_000
+    # Indian scripts take several times more tokens than English, so translate
+    # in modest chunks split at paragraph boundaries.
+    max_chars = 30_000
 
     instruction = (
         "You are a translator. Translate ALL of the following text completely into "
@@ -457,17 +479,16 @@ def translate_text(text, language, anthropic_key):
     )
 
     def call(t):
-        msg = client.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=4000,
-            messages=[{"role": "user", "content": instruction + "\n\n" + t}],
-        )
-        return msg.content[0].text
+        try:
+            return ask_claude(anthropic_key, instruction + "\n\n" + t,
+                              max_tokens=LONG_OUTPUT_TOKENS)
+        except ClaudeTruncated:
+            if len(t) < 4000:
+                raise
+            first, second = _split_in_two(t)
+            return call(first) + "\n\n" + call(second)
 
-    if len(text) > max_chars:
-        parts = [text[i:i+max_chars] for i in range(0, len(text), max_chars)]
-        return "\n\n".join(call(p) for p in parts)
-    return call(text)
+    return "\n\n".join(call(p) for p in _paragraph_chunks(text, max_chars))
 
 
 
@@ -482,9 +503,7 @@ def analyze_discourse(
 ) -> dict:
     """Analyze transcript for speaker, topic, scriptures, key terms.
     Optional hints provided by the user take priority over auto-detection."""
-    import anthropic
     import json
-    client = anthropic.Anthropic(api_key=anthropic_key)
 
     # Build context from user hints
     hints = ""
@@ -515,12 +534,7 @@ def analyze_discourse(
     )
 
     try:
-        msg = client.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=600,
-            messages=[{"role": "user", "content": prompt}]
-        )
-        text = msg.content[0].text.strip()
+        text = ask_claude(anthropic_key, prompt).strip()
         text = text.replace("```json", "").replace("```", "").strip()
         return json.loads(text)
     except Exception:

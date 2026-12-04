@@ -1,0 +1,13 @@
+# Secrets — never commit (Streamlit Cloud keeps its own copy under Settings → Secrets)
+.streamlit/secrets.toml
+.env
+*.json.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS
+.DS_Store
