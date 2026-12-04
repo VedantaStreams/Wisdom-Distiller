@@ -550,10 +550,8 @@ def analyze_discourse(
 
 # ── PDF export ─────────────────────────────────────────────────────────────────
 
-def _parse_markdown_table(content: str):
-    """Parse markdown table into (headers, rows). Returns None if not a table."""
-    lines = [l.strip() for l in content.strip().split("\n") if l.strip()]
-    table_lines = [l for l in lines if l.startswith("|")]
+def _parse_table_lines(table_lines: list):
+    """Parse markdown table rows ("| a | b |") into (headers, rows), or None."""
     if len(table_lines) < 2:
         return None
     def is_sep(row):
@@ -566,6 +564,55 @@ def _parse_markdown_table(content: str):
     if len(rows) < 2:
         return None
     return rows[0], rows[1:]
+
+
+def _parse_markdown_table(content: str):
+    """Return (headers, rows) when the content IS a table (table rows make up
+    most of its lines); None for prose, even prose that contains a table.
+    A transcript with a glossary table must not be exported as just the table."""
+    lines = [l.strip() for l in content.strip().split("\n") if l.strip()]
+    table_lines = [l for l in lines if l.startswith("|")]
+    if not lines or len(table_lines) < 0.8 * len(lines):
+        return None
+    return _parse_table_lines(table_lines)
+
+
+def _md_blocks(content: str) -> list:
+    """Split prose into ("line", text) entries, with each run of markdown table
+    rows collapsed into one ("table", headers, rows) entry, in document order."""
+    blocks, pending = [], []
+
+    def flush():
+        if pending:
+            parsed = _parse_table_lines(pending)
+            if parsed:
+                blocks.append(("table", parsed[0], parsed[1]))
+            else:
+                blocks.extend(("line", l) for l in pending)
+            pending.clear()
+
+    for line in content.split("\n"):
+        s = line.strip()
+        if s.startswith("|"):
+            pending.append(s)
+            continue
+        flush()
+        blocks.append(("line", s))
+    flush()
+    return blocks
+
+
+def _html_table(headers: list, rows: list, fmt=lambda t: t) -> str:
+    """Markdown table rows as a styled HTML table (WeasyPrint PDF)."""
+    header_cells = "".join(f"<th>{fmt(h)}</th>" for h in headers)
+    body_rows = ""
+    for i, row in enumerate(rows):
+        row = row + [""] * (len(headers) - len(row))
+        bg = "#f9f6f0" if i % 2 == 0 else "#ffffff"
+        cells = "".join(f"<td>{fmt(c)}</td>" for c in row)
+        body_rows += f'<tr style="background:{bg};">{cells}</tr>'
+    return (f"<table><thead><tr>{header_cells}</tr></thead>"
+            f"<tbody>{body_rows}</tbody></table>")
 
 
 def make_pdf(title: str, content: str,
@@ -624,18 +671,7 @@ def _make_pdf_weasyprint(title: str, content: str,
 
     if is_table:
         headers, rows = parsed
-        header_cells = "".join(f"<th>{h}</th>" for h in headers)
-        body_rows = ""
-        for i, row in enumerate(rows):
-            while len(row) < len(headers):
-                row.append("")
-            bg = "#f9f6f0" if i % 2 == 0 else "#ffffff"
-            cells = "".join(f"<td>{c}</td>" for c in row)
-            body_rows += f'<tr style="background:{bg};">{cells}</tr>'
-        main_content = (
-            f"<table><thead><tr>{header_cells}</tr></thead>"
-            f"<tbody>{body_rows}</tbody></table>"
-        )
+        main_content = _html_table(headers, rows)
         landscape = "size: A4 landscape;"
     else:
         import re as _re
@@ -646,8 +682,12 @@ def _make_pdf_weasyprint(title: str, content: str,
             return t
         paragraphs = ""
         in_list = False
-        for line in content.split("\n"):
-            s = line.strip()
+        for block in _md_blocks(content):
+            if block[0] == "table":
+                if in_list: paragraphs += "</ul>"; in_list = False
+                paragraphs += _html_table(block[1], block[2], _md_inline)
+                continue
+            s = block[1]
             if s.startswith("### "):
                 if in_list: paragraphs += "</ul>"; in_list = False
                 paragraphs += f"<h3>{_md_inline(s[4:])}</h3>"
@@ -754,6 +794,7 @@ table {{
     width: 100%;
     border-collapse: collapse;
     font-size: 9px;
+    margin: 8px 0 12px;
     page-break-inside: auto;
 }}
 thead tr {{
@@ -861,14 +902,12 @@ def _make_pdf_reportlab(title: str, content: str,
             ]))
             story.append(vtbl)
         story.append(Spacer(1, 0.4*cm))
-    if is_table:
-        headers, rows = parsed
-        table_data = [[Paragraph(h, header_style) for h in headers]]
+
+    def _rl_table(headers, rows, page_w, fmt=lambda t: t, bottom_pad=20):
+        table_data = [[Paragraph(fmt(h), header_style) for h in headers]]
         for row in rows:
-            while len(row) < len(headers):
-                row.append("")
-            table_data.append([Paragraph(c, cell_style) for c in row])
-        page_w = landscape(A4)[0] - 3*cm
+            row = row + [""] * (len(headers) - len(row))
+            table_data.append([Paragraph(fmt(c), cell_style) for c in row])
         col_w = page_w / len(headers)
         tbl = Table(table_data, colWidths=[col_w]*len(headers), repeatRows=1)
         tbl.setStyle(TableStyle([
@@ -879,11 +918,15 @@ def _make_pdf_reportlab(title: str, content: str,
              [colors.HexColor("#f9f6f0"), colors.HexColor("#ffffff")]),
             ("GRID", (0,0), (-1,-1), 0.5, colors.HexColor("#cccccc")),
             ("TOPPADDING",    (0,0), (-1,-1), 6),
-            ("BOTTOMPADDING", (0,0), (-1,-1), 20),
+            ("BOTTOMPADDING", (0,0), (-1,-1), bottom_pad),
             ("LEFTPADDING",   (0,0), (-1,-1), 6),
             ("RIGHTPADDING",  (0,0), (-1,-1), 6),
         ]))
-        story.append(tbl)
+        return tbl
+
+    if is_table:
+        headers, rows = parsed
+        story.append(_rl_table(headers, rows, landscape(A4)[0] - 3*cm))
     else:
         import re as _re2
         def _rl_inline(t):
@@ -896,8 +939,13 @@ def _make_pdf_reportlab(title: str, content: str,
             t = _re2.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', r'<i>\1</i>', t)
             return t
         in_list = False
-        for line in content.split("\n"):
-            s = line.strip()
+        for block in _md_blocks(content):
+            if block[0] == "table":
+                story.append(_rl_table(block[1], block[2], A4[0] - 3*cm,
+                                       _rl_inline, bottom_pad=6))
+                story.append(Spacer(1, 0.3*cm))
+                continue
+            s = block[1]
             if s.startswith("### "):
                 story.append(Spacer(1, 0.15*cm))
                 story.append(Paragraph(_rl_inline(s[4:]), header_style))
@@ -950,9 +998,7 @@ def make_docx(title: str, content: str, speaker: str = "", topic: str = "",
 
     doc.add_paragraph()
 
-    if is_table:
-        headers, rows = parsed
-
+    def _docx_table(headers, rows, col_width, fmt=lambda t: t):
         # Add Word table
         num_cols = len(headers)
         tbl = doc.add_table(rows=1 + len(rows), cols=num_cols)
@@ -961,12 +1007,12 @@ def make_docx(title: str, content: str, speaker: str = "", topic: str = "",
         # Header row
         hdr_cells = tbl.rows[0].cells
         for i, h in enumerate(headers):
-            hdr_cells[i].text = h
-            run = hdr_cells[i].paragraphs[0].runs[0]
-            run.bold = True
-            run.font.size = Pt(9)
-            run.font.name = "Arial Unicode MS"
-            run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+            hdr_cells[i].text = fmt(h)
+            for run in hdr_cells[i].paragraphs[0].runs:
+                run.bold = True
+                run.font.size = Pt(9)
+                run.font.name = "Arial Unicode MS"
+                run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
             # Gold background for header
             tc = hdr_cells[i]._tc
             tcPr = tc.get_or_add_tcPr()
@@ -978,13 +1024,12 @@ def make_docx(title: str, content: str, speaker: str = "", topic: str = "",
 
         # Data rows
         for r_idx, row in enumerate(rows):
-            while len(row) < num_cols:
-                row.append("")
+            row = row + [""] * (num_cols - len(row))
             row_cells = tbl.rows[r_idx + 1].cells
             # Alternating row background
             fill_color = "F9F6F0" if r_idx % 2 == 0 else "FFFFFF"
-            for c_idx, cell_text in enumerate(row):
-                row_cells[c_idx].text = cell_text
+            for c_idx, cell_text in enumerate(row[:num_cols]):
+                row_cells[c_idx].text = fmt(cell_text)
                 run = row_cells[c_idx].paragraphs[0].runs
                 if run:
                     run[0].font.size = Pt(8)
@@ -998,10 +1043,14 @@ def make_docx(title: str, content: str, speaker: str = "", topic: str = "",
                 shd.set(qn("w:fill"), fill_color)
                 tcPr.append(shd)
 
-        # Auto-fit columns
+        # Fixed column widths
         for col in tbl.columns:
             for cell in col.cells:
-                cell.width = Cm(5)
+                cell.width = col_width
+
+    if is_table:
+        headers, rows = parsed
+        _docx_table(headers, rows, Cm(5))
 
     else:
         import re as _re3
@@ -1022,8 +1071,15 @@ def make_docx(title: str, content: str, speaker: str = "", topic: str = "",
                 else:
                     run = para.add_run(_re3.sub(r'\*(.+?)\*', r'\1', part))
                     run.font.name = "Arial Unicode MS"
-        for line in content.split("\n"):
-            s = line.strip()
+        sec = doc.sections[0]
+        usable_w = sec.page_width - sec.left_margin - sec.right_margin
+        for block in _md_blocks(content):
+            if block[0] == "table":
+                _docx_table(block[1], block[2],
+                            int(usable_w / len(block[1])), _clean)
+                doc.add_paragraph()
+                continue
+            s = block[1]
             if s.startswith("### "):
                 h = doc.add_heading(_clean(s[4:]), level=3)
                 h.runs[0].font.name = "Arial Unicode MS"
